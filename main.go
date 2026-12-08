@@ -47,6 +47,10 @@ func main() {
 	if err := db.AutoMigrate(&User{}, &Article{}, &Profile{}); err != nil {
 		log.Fatalf("数据库迁移失败: %v", err)
 	}
+
+	taskManager := NewTaskManager(3)
+	defer taskManager.Stop()
+
 	r := gin.Default()
 	r.POST("/users", createUser)
 	r.POST("/users/with-profile", createUserWithProfile)
@@ -60,6 +64,8 @@ func main() {
 	r.GET("/articles/:id", getArticleByID)
 	r.PUT("/articles/:id", updateArticleByID)
 	r.DELETE("/articles/:id", deleteArticleByID)
+
+	registerTaskRoutes(r, taskManager)
 
 	if err := r.Run(":8080"); err != nil {
 		log.Fatal("服务启动失败：", err)
