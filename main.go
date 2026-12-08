@@ -69,13 +69,54 @@ func createUser(c *gin.Context) {
 }
 
 func listUsers(c *gin.Context) {
-	var users []User
-	if err := db.Order("id DESC").Find(&users).Error; err != nil {
-		log.Printf("查询用户失败: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	page, err := strconv.Atoi(c.DefaultQuery("page", "1"))
+	if err != nil || page < 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "page 必须是正整数"})
 		return
 	}
-	c.JSON(http.StatusOK, users)
+
+	size, err := strconv.Atoi(c.DefaultQuery("size", "10"))
+	if err != nil || size < 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "size 必须是正整数"})
+		return
+	}
+	if size > 100 {
+		size = 100
+	}
+
+	name := c.Query("name")
+	countQuery := db.Model(&User{})
+	listQuery := db.Model(&User{})
+	if name != "" {
+		countQuery = countQuery.Where("name LIKE ?", "%"+name+"%")
+		listQuery = listQuery.Where("name LIKE ?", "%"+name+"%")
+	}
+
+	var total int64
+	if err := countQuery.Count(&total).Error; err != nil {
+		log.Printf("统计用户总数失败: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询用户失败"})
+		return
+	}
+
+	users := make([]User, 0)
+	offset := (page - 1) * size
+	if err := listQuery.
+		Order("id DESC").
+		Offset(offset).
+		Limit(size).
+		Find(&users).Error; err != nil {
+		log.Printf("查询用户列表失败: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询用户失败"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"list":  users,
+		"total": total,
+		"page":  page,
+		"size":  size,
+	})
 }
 
 func getUserByID(c *gin.Context) {

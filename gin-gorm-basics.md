@@ -44,6 +44,30 @@ if err != nil {
 }
 ```
 
+`strconv` 是 Go 标准库，用于字符串和基本数值类型之间的转换，使用前需要导入：
+
+```go
+import "strconv"
+```
+
+常用方法：
+
+| 功能 | 写法 | 说明 |
+|---|---|---|
+| 字符串转 `int` | `page, err := strconv.Atoi("1")` | 常用于 `page`、`size` 等查询参数 |
+| 字符串转无符号整数 | `id, err := strconv.ParseUint("1", 10, 64)` | 不接受负数，常用于主键 ID |
+| 字符串转有符号整数 | `n, err := strconv.ParseInt("-1", 10, 64)` | 可以解析负数 |
+| `int` 转字符串 | `s := strconv.Itoa(1)` | 不需要接收 `error` |
+| 整数转字符串 | `s := strconv.FormatInt(1, 10)` | 第二个参数表示进制，`10` 为十进制 |
+
+`ParseUint(s, 10, 64)` 的三个参数依次是：待转换字符串、进制、结果位数；返回值类型是 `uint64`。
+
+注意：
+
+- 转换失败时必须检查 `err`，不能继续使用转换结果。
+- `ParseUint("0", 10, 64)` 不会报错；如果 ID 必须大于 `0`，还需要额外判断 `id == 0`。
+- `Atoi` 适合转换 `int`，`ParseInt` 和 `ParseUint` 更适合需要指定位数或处理正负数的场景。
+
 ### 3. 请求结构体与校验
 
 ```go
