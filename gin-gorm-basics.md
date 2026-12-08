@@ -236,6 +236,22 @@ type User struct {
 - `Find` 查不到时不返回错误，结果为空切片。
 - 结构体作为查询条件时，零值字段默认会被忽略；需要按零值查询时可使用 Map。
 
+`Find(&articles)` 执行的是 `SELECT` 查询，会把数据库结果填充到 Go 内存中的切片，不是向数据库插入数据；`Create` 才执行 `INSERT`。这里传 `&articles` 是为了让 GORM 能修改切片的长度和内容。
+
+查询列表前常见的初始化方式：
+
+```go
+articles := make([]Article, 0)
+```
+
+它表示创建一个非 `nil` 的空切片，初始长度为 `0`，等价于 `articles := []Article{}`。这样无数据时通常能返回 `[]`，而不是 `null`：
+
+```json
+{"list": []}
+```
+
+`var articles []Article` 声明的是 `nil` 切片，没有数据时 JSON 通常会序列化为 `null`。
+
 处理记录不存在：
 
 ```go
@@ -311,17 +327,19 @@ offset := (page - 1) * size
 var users []User
 var total int64
 
-query := db.Model(&User{})
+countQuery := db.Model(&User{})
+listQuery := db.Model(&User{})
 
 if name != "" {
-    query = query.Where("name LIKE ?", "%"+name+"%")
+    countQuery = countQuery.Where("name LIKE ?", "%"+name+"%")
+    listQuery = listQuery.Where("name LIKE ?", "%"+name+"%")
 }
 
-if err := query.Count(&total).Error; err != nil {
+if err := countQuery.Count(&total).Error; err != nil {
     // 处理错误
 }
 
-if err := query.
+if err := listQuery.
     Order("id DESC").
     Offset(offset).
     Limit(size).
@@ -336,35 +354,158 @@ if err := query.
 offset = (page - 1) * size
 ```
 
+`countQuery` 和 `listQuery` 的筛选条件必须一致，但用途不同：
+
+- `countQuery` 只负责统计符合条件的总记录数，不受 `Offset`、`Limit` 影响。
+- `listQuery` 负责排序、跳过指定数量并查询当前页数据。
+- 分开使用可以避免分页状态干扰 `COUNT`；通常仍会执行两次 SQL。
+- `total` 是符合筛选条件的总记录数，不是当前页的记录数。
+- 页码超出范围时通常返回空列表，而不是报错。
+
 排序字段如果由前端传入，必须使用白名单，不能直接拼接用户输入。
 
-### 7. 事务与关联查询
+### 7. 事务
 
-事务：
+事务（Transaction）把多个数据库操作组成一个整体：**要么全部成功，要么全部撤销**。
+
+例如转账需要先从 A 账户扣钱，再给 B 账户加钱。如果第二步失败，第一步也应该撤销。
+
+事务的基本过程：
+
+```text
+BEGIN：开启事务
+COMMIT：全部成功，提交事务，修改生效
+ROLLBACK：发生错误，回滚事务，撤销事务内的修改
+```
+
+GORM 可以使用 `db.Transaction` 自动完成提交或回滚：
 
 ```go
 err := db.Transaction(func(tx *gorm.DB) error {
     if err := tx.Create(&user).Error; err != nil {
         return err
     }
+
+    profile.UserID = user.ID
     if err := tx.Create(&profile).Error; err != nil {
         return err
     }
+
     return nil
 })
 ```
 
-- 返回 `nil`：提交事务。
-- 返回 `error`：回滚事务。
-- 事务内使用 `tx`，不要继续使用外层 `db`。
+规则：
 
-关联查询：
+- 回调返回 `nil`：提交事务。
+- 回调返回 `error`：回滚事务。
+- 事务内使用 `tx`，不要继续使用外层 `db`。
+- 单条写入通常不需要显式事务；多个写入需要保持一致时更适合使用事务。
+
+创建用户后，GORM 会把自增主键写回 `user.ID`，因此随后可以设置 `profile.UserID = user.ID`。如果资料创建失败，前面已经插入的用户也会回滚。
+
+当前项目还提供了 `simulate_failure` 开关，用于演示主动失败：
+
+```go
+if req.SimulateFailure {
+    return errors.New("模拟后续处理失败")
+}
+return nil
+```
+
+`SimulateFailure` 不是 Gin、GORM 或 Go 的特殊关键字，而是自定义的 bool 请求字段。设为 `true` 时，即使用户和资料已经执行插入，事务也会因为返回错误而全部回滚；不传时默认是 `false`，事务正常提交。
+
+正常创建请求：
+
+```json
+{
+  "name": "事务用户",
+  "email": "tx@example.com",
+  "introduction": "学习 GORM 事务"
+}
+```
+
+模拟回滚请求：
+
+```json
+{
+  "name": "回滚用户",
+  "email": "rollback@example.com",
+  "introduction": "测试事务回滚",
+  "simulate_failure": true
+}
+```
+
+预期结果：
+
+- 正常请求返回 `201`，用户和资料都保留。
+- 模拟失败请求返回 `500`，本次插入的用户和资料都不保留。
+- 回滚后自增 ID 仍可能出现跳号，这是数据库自增计数机制导致的，不代表数据没有回滚。
+
+### 8. 关联查询与 Preload
+
+当前项目使用 `Article` 表示文章模型，避免与 HTTP 的 `POST` 请求方法混淆。文章与用户的关联声明：
+
+```go
+type Article struct {
+    ID      uint   `gorm:"primaryKey" json:"id"`
+    UserID  uint   `gorm:"not null;index" json:"user_id"`
+    Title   string `gorm:"size:128;not null" json:"title"`
+    Content string `gorm:"type:text;not null" json:"content"`
+    User    User   `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"user"`
+}
+```
+
+字段和标签说明：
+
+- `UserID`：文章表中的外键字段，表示作者 ID。
+- `gorm:"index"`：为 `user_id` 建立普通索引，加快按用户查询文章。
+- `User`：Go 结构体中的关联字段，用于承载作者数据，不是文章表中的普通列。
+- `foreignKey:UserID`：表示通过 `articles.user_id` 关联 `users.id`。
+- `OnDelete:CASCADE`：删除用户时，由数据库级联删除该用户的文章。
+
+`Profile` 中的 `UserID` 使用 `uniqueIndex`，表示一个用户最多有一条资料。目前 `Profile` 没有声明 `User` 关联和级联删除约束，因此删除用户时资料不会自动级联删除。
+
+常用关联查询：
 
 | 功能 | 写法 |
 |---|---|
-| 查询文章并预加载作者 | `db.Preload("User").Find(&posts)` |
-| 查询用户并预加载文章 | `db.Preload("Posts").First(&user, id)` |
-| 查询某用户的文章 | `db.Where("user_id = ?", userID).Find(&posts)` |
+| 查询文章并预加载作者 | `db.Preload("User").Find(&articles)` |
+| 查询用户并预加载文章 | `db.Preload("Articles").First(&user, id)` |
+| 查询某用户的文章 | `db.Where("user_id = ?", userID).Find(&articles)` |
+
+`Preload("User")` 的主要作用是：**查询文章时，把关联的作者数据也查询出来，并填充到 `Article.User` 字段。**
+
+大致过程：
+
+1. 查询文章列表；
+2. 收集文章中的 `user_id`；
+3. 批量查询对应作者；
+4. 将作者信息填充到每篇文章的 `User` 字段。
+
+`"User"` 是 Go 结构体字段名，不是 JSON 字段名 `"user"`，也不是表名 `users`。
+
+如果不使用 `Preload("User")`，文章的 `User` 字段通常不会被填充，可能返回零值。若在遍历文章时逐篇查询作者，则可能产生 N+1 查询：
+
+```text
+1 次文章查询 + N 次作者查询
+```
+
+使用 `Preload` 批量加载后，通常可以减少为：
+
+```text
+1 次文章查询 + 1 次作者查询
+```
+
+### 9. 当前项目练习验收状态
+
+| 能力 | 当前代码 | 验收前还需确认 |
+|---|---|---|
+| 分页 | `listUsers` 支持 `page`、`size`、`name`、`total` | 总数、当前页、搜索和分页边界正确 |
+| 关联查询 | `Article.User`、`Preload("User")`、按 `user_id` 筛选 | 文章响应包含作者，按用户筛选正确 |
+| 事务 | `createUserWithProfile` 和 `simulate_failure` | 正常提交，失败时用户和资料均回滚 |
+
+代码已经通过 `gofmt` 和 `go test ./...`，但尚未连接 MySQL 做真实 HTTP 和 SQL 验证，因此学习计划中的“GORM 实现事务、关联查询、分页”暂未勾选。**代码编写完成不等于项目验收完成。**
 
 ## 三、HTTP 状态码选择
 
